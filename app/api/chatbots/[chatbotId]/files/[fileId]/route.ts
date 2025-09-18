@@ -4,8 +4,8 @@ import OpenAI from "openai"
 import { fileTypes as codeFile } from "@/lib/validations/codeInterpreter"
 import { fileTypes as searchFile } from "@/lib/validations/fileSearch"
 import { fileUpdateSchema } from "@/lib/validations/apiFile"
-import { getFileWithChatbotOwnership } from "@/lib/auth/chatbot-access"
 import { uploadFileToServices, deleteFileFromServices, updateAssistantWithFile } from "@/lib/openai/file-operations"
+import { getFileForChatbot } from "@/lib/auth/chatbot-access"
 
 export const maxDuration = 60
 
@@ -16,6 +16,10 @@ const routeContextSchema = z.object({
     }),
 })
 
+export async function OPTIONS(req: Request) {
+    return new Response('Ok', { status: 200 })
+}
+
 
 // GET /api/chatbots/[chatbotId]/files/[fileId] - Get file metadata
 export async function GET(
@@ -25,7 +29,7 @@ export async function GET(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const file = await getFileWithChatbotOwnership(params.chatbotId, params.fileId)
+        const file = await getFileForChatbot(params.chatbotId, params.fileId)
 
         if (!file) {
             return new Response("File not found", { status: 404 })
@@ -54,7 +58,7 @@ export async function PUT(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const file = await getFileWithChatbotOwnership(params.chatbotId, params.fileId)
+        const file = await getFileForChatbot(params.chatbotId, params.fileId)
 
         if (!file) {
             return new Response("File not found", { status: 404 })
@@ -180,7 +184,7 @@ export async function DELETE(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const file = await getFileWithChatbotOwnership(params.chatbotId, params.fileId)
+        const file = await getFileForChatbot(params.chatbotId, params.fileId)
 
         if (!file) {
             return new Response("File not found", { status: 404 })

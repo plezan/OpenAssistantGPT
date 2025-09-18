@@ -1,10 +1,10 @@
 import { db } from "@/lib/db"
 
 /**
- * Verify that a chatbot exists and return its details with userId for ownership verification
- * Used by API routes that need to validate chatbot access without NextAuth session
+ * Get a chatbot by ID for public API routes
+ * Used by public routes that only need to verify chatbot existence
  */
-export async function getChatbotWithOwnership(chatbotId: string) {
+export async function getChatbot(chatbotId: string) {
     const chatbot = await db.chatbot.findUnique({
         where: {
             id: chatbotId,
@@ -21,10 +21,10 @@ export async function getChatbotWithOwnership(chatbotId: string) {
 }
 
 /**
- * Verify that a file belongs to a specific chatbot and return file details
- * Used for file-specific operations
+ * Get a file that belongs to a specific chatbot
+ * Used for file-specific operations in public API routes
  */
-export async function getFileWithChatbotOwnership(chatbotId: string, fileId: string) {
+export async function getFileForChatbot(chatbotId: string, fileId: string) {
     const file = await db.file.findFirst({
         where: {
             id: fileId,
@@ -40,7 +40,6 @@ export async function getFileWithChatbotOwnership(chatbotId: string, fileId: str
             openAIFileId: true,
             blobUrl: true,
             createdAt: true,
-            userId: true,
         },
     })
 

@@ -1,10 +1,7 @@
 import { db } from "@/lib/db"
 import { z } from "zod"
 import OpenAI from "openai"
-import { getUserSubscriptionPlan } from "@/lib/subscription"
-import { RequiresHigherPlanError } from "@/lib/exceptions"
 import { fileUploadSchema } from "@/lib/validations/apiFile"
-import { getChatbotWithOwnership } from "@/lib/auth/chatbot-access"
 import { uploadFileToServices, updateAssistantWithFile } from "@/lib/openai/file-operations"
 
 export const maxDuration = 60
@@ -15,6 +12,10 @@ const routeContextSchema = z.object({
     }),
 })
 
+export async function OPTIONS(req: Request) {
+    return new Response('Ok', { status: 200 })
+}
+
 // GET /api/chatbots/[chatbotId]/files - List all files for a chatbot
 export async function GET(
     req: Request,
@@ -23,7 +24,17 @@ export async function GET(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const chatbot = await getChatbotWithOwnership(params.chatbotId)
+        const chatbot = await db.chatbot.findUnique({
+            where: {
+                id: params.chatbotId,
+            },
+            select: {
+                id: true,
+                userId: true,
+                name: true,
+                openaiId: true,
+            },
+        })
 
         if (!chatbot) {
             return new Response("Chatbot not found", { status: 404 })
@@ -75,18 +86,6 @@ export async function POST(
 
         if (!chatbot) {
             return new Response("Chatbot not found", { status: 404 })
-        }
-
-        // Validate user subscription plan
-        const subscriptionPlan = await getUserSubscriptionPlan(chatbot.userId)
-        const fileCount = await db.file.count({
-            where: {
-                userId: chatbot.userId,
-            },
-        })
-
-        if (fileCount >= subscriptionPlan.maxFiles) {
-            throw new RequiresHigherPlanError()
         }
 
         const json = await req.json()
@@ -174,9 +173,6 @@ export async function POST(
             return new Response(JSON.stringify(error.issues), { status: 422 })
         }
 
-        if (error instanceof RequiresHigherPlanError) {
-            return new Response("Requires Higher plan", { status: 402 })
-        }
 
         return new Response(null, { status: 500 })
     }
