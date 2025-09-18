@@ -1,6 +1,8 @@
 import { db } from "@/lib/db"
 import { z } from "zod"
 import OpenAI from "openai"
+import { fileTypes as codeFile } from "@/lib/validations/codeInterpreter"
+import { fileTypes as searchFile } from "@/lib/validations/fileSearch"
 import { fileUpdateSchema } from "@/lib/validations/apiFile"
 import { getFileWithChatbotOwnership } from "@/lib/auth/chatbot-access"
 import { uploadFileToServices, deleteFileFromServices, updateAssistantWithFile } from "@/lib/openai/file-operations"
@@ -17,7 +19,7 @@ const routeContextSchema = z.object({
 
 // GET /api/chatbots/[chatbotId]/files/[fileId] - Get file metadata
 export async function GET(
-    req: Request,
+    _req: Request,
     context: z.infer<typeof routeContextSchema>
 ) {
     try {
@@ -70,6 +72,7 @@ export async function PUT(
 
         const json = await req.json()
         const body = fileUpdateSchema.parse(json)
+        const { filename, content } = body
 
         // Validate file extension
         const validExtensions = [...codeFile, ...searchFile]
@@ -96,120 +99,56 @@ export async function PUT(
             apiKey: openAIConfig.globalAPIKey,
         })
 
-        // Delete old file from OpenAI
+        // Remove file from OpenAI assistant first
         try {
-            await openai.files.del(file.openAIFileId)
-        } catch (error) {
-            console.log(`Could not delete OpenAI file ${file.openAIFileId}:`, error)
+            await updateAssistantWithFile(
+                chatbot.id,
+                chatbot.name,
+                chatbot.openaiId,
+                file.openAIFileId,
+                file.name,
+                openai,
+                'remove'
+            )
+        } catch (error: unknown) {
+            console.warn('Failed to remove file from assistant:', error)
         }
 
-        // Delete old file from Vercel Blob
-        try {
-            await del(file.blobUrl)
-        } catch (error) {
-            console.log(`Could not delete blob file ${file.blobUrl}:`, error)
+        // Delete old files from services
+        await deleteFileFromServices(file.openAIFileId, file.blobUrl, openai)
+
+        // Upload new file to both services
+        const uploadResult = await uploadFileToServices(filename, content, openai)
+        if (!uploadResult.success) {
+            return new Response(`File upload failed: ${uploadResult.error}`, { status: 500 })
         }
 
-        // Decode base64 content and upload new file
-        const fileBuffer = Buffer.from(content, 'base64')
-        const blob = await put(filename, fileBuffer, {
-            access: 'public',
-        })
-
-        // Upload new file to OpenAI
-        const newOpenaiFile = await openai.files.create({
-            file: await fetch(blob.url),
-            purpose: 'assistants',
-        })
-
-        // Update file record
+        // Update file record in database
         const updatedFile = await db.file.update({
             where: {
                 id: params.fileId,
             },
             data: {
                 name: filename,
-                blobUrl: blob.url,
-                openAIFileId: newOpenaiFile.id,
+                blobUrl: uploadResult.blobUrl!,
+                openAIFileId: uploadResult.fileId!,
             },
         })
 
-        // Update chatbot assistant
-        const oldExtension = file.name.split('.').pop()?.toLowerCase()
-        const isOldCodeFile = oldExtension && codeFile.includes(oldExtension)
-        const isOldSearchFile = oldExtension && searchFile.includes(oldExtension)
-        const isNewCodeFile = codeFile.includes(fileExtension)
-        const isNewSearchFile = searchFile.includes(fileExtension)
-
-        // Remove from old tool resources
-        const assistant = await openai.beta.assistants.retrieve(chatbot.openaiId)
-
-        if (isOldCodeFile) {
-            const currentFileIds = assistant.tool_resources?.code_interpreter?.file_ids || []
-            const updatedFileIds = currentFileIds.filter(id => id !== file.openAIFileId)
-            
-            await openai.beta.assistants.update(chatbot.openaiId, {
-                tool_resources: {
-                    ...assistant.tool_resources,
-                    code_interpreter: {
-                        file_ids: updatedFileIds,
-                    },
-                },
-            })
-        }
-
-        if (isOldSearchFile) {
-            // Remove from vector store
-            const vectorStores = await openai.beta.vectorStores.list()
-            const vectorStore = vectorStores.data.find((vs) => vs.name === `Vector Store - ${chatbot.name}`)
-            
-            if (vectorStore) {
-                try {
-                    await openai.beta.vectorStores.files.del(vectorStore.id, file.openAIFileId)
-                } catch (error) {
-                    console.log(`Could not remove file from vector store:`, error)
-                }
-            }
-        }
-
-        // Add to new tool resources
-        if (isNewCodeFile) {
-            const currentFileIds = assistant.tool_resources?.code_interpreter?.file_ids || []
-            
-            await openai.beta.assistants.update(chatbot.openaiId, {
-                tool_resources: {
-                    ...assistant.tool_resources,
-                    code_interpreter: {
-                        file_ids: [...currentFileIds, newOpenaiFile.id],
-                    },
-                },
-            })
-        }
-
-        if (isNewSearchFile) {
-            // Add to vector store
-            const vectorStores = await openai.beta.vectorStores.list()
-            let vectorStore = vectorStores.data.find((vs) => vs.name === `Vector Store - ${chatbot.name}`)
-
-            if (!vectorStore) {
-                vectorStore = await openai.beta.vectorStores.create({
-                    name: `Vector Store - ${chatbot.name}`,
-                    file_ids: [newOpenaiFile.id],
-                })
-            } else {
-                await openai.beta.vectorStores.files.create(vectorStore.id, {
-                    file_id: newOpenaiFile.id,
-                })
-            }
-
-            await openai.beta.assistants.update(chatbot.openaiId, {
-                tool_resources: {
-                    ...assistant.tool_resources,
-                    file_search: {
-                        vector_store_ids: [vectorStore.id],
-                    },
-                },
-            })
+        // Add new file to OpenAI assistant
+        try {
+            await updateAssistantWithFile(
+                chatbot.id,
+                chatbot.name,
+                chatbot.openaiId,
+                uploadResult.fileId!,
+                filename,
+                openai,
+                'add'
+            )
+        } catch (error: unknown) {
+            console.error('Failed to add file to assistant:', error)
+            // Continue - file is still updated even if assistant update fails
         }
 
         return new Response(JSON.stringify({
@@ -235,7 +174,7 @@ export async function PUT(
 
 // DELETE /api/chatbots/[chatbotId]/files/[fileId] - Delete file
 export async function DELETE(
-    req: Request,
+    _req: Request,
     context: z.infer<typeof routeContextSchema>
 ) {
     try {
@@ -275,53 +214,23 @@ export async function DELETE(
             apiKey: openAIConfig.globalAPIKey,
         })
 
-        // Remove from OpenAI assistant
-        const fileExtension = file.name.split('.').pop()?.toLowerCase()
-        const isCodeFile = fileExtension && codeFile.includes(fileExtension)
-        const isSearchFile = fileExtension && searchFile.includes(fileExtension)
-
-        if (isCodeFile) {
-            const assistant = await openai.beta.assistants.retrieve(chatbot.openaiId)
-            const currentFileIds = assistant.tool_resources?.code_interpreter?.file_ids || []
-            const updatedFileIds = currentFileIds.filter(id => id !== file.openAIFileId)
-            
-            await openai.beta.assistants.update(chatbot.openaiId, {
-                tool_resources: {
-                    ...assistant.tool_resources,
-                    code_interpreter: {
-                        file_ids: updatedFileIds,
-                    },
-                },
-            })
-        }
-
-        if (isSearchFile) {
-            // Remove from vector store
-            const vectorStores = await openai.beta.vectorStores.list()
-            const vectorStore = vectorStores.data.find((vs) => vs.name === `Vector Store - ${chatbot.name}`)
-            
-            if (vectorStore) {
-                try {
-                    await openai.beta.vectorStores.files.del(vectorStore.id, file.openAIFileId)
-                } catch (error) {
-                    console.log(`Could not remove file from vector store:`, error)
-                }
-            }
-        }
-
-        // Delete from OpenAI
+        // Remove file from OpenAI assistant
         try {
-            await openai.files.del(file.openAIFileId)
-        } catch (error) {
-            console.log(`Could not delete OpenAI file ${file.openAIFileId}:`, error)
+            await updateAssistantWithFile(
+                chatbot.id,
+                chatbot.name,
+                chatbot.openaiId,
+                file.openAIFileId,
+                file.name,
+                openai,
+                'remove'
+            )
+        } catch (error: unknown) {
+            console.warn('Failed to remove file from assistant:', error)
         }
 
-        // Delete from Vercel Blob
-        try {
-            await del(file.blobUrl)
-        } catch (error) {
-            console.log(`Could not delete blob file ${file.blobUrl}:`, error)
-        }
+        // Delete files from services
+        await deleteFileFromServices(file.openAIFileId, file.blobUrl, openai)
 
         // Delete from database
         await db.chatbotFiles.deleteMany({

@@ -1,6 +1,5 @@
 import OpenAI from "openai"
 import { put, del } from '@vercel/blob'
-import { db } from "@/lib/db"
 import { fileTypes as codeFile } from "@/lib/validations/codeInterpreter"
 import { fileTypes as searchFile } from "@/lib/validations/fileSearch"
 
@@ -73,7 +72,7 @@ export async function deleteFileFromServices(
 }
 
 export async function updateAssistantWithFile(
-    chatbotId: string,
+    _chatbotId: string,
     chatbotName: string,
     openaiId: string,
     openaiFileId: string,
@@ -94,7 +93,7 @@ export async function updateAssistantWithFile(
         
         const updatedFileIds = operation === 'add' 
             ? [...currentFileIds, openaiFileId]
-            : currentFileIds.filter(id => id !== openaiFileId)
+            : currentFileIds.filter((id: string) => id !== openaiFileId)
         
         await openai.beta.assistants.update(openaiId, {
             tool_resources: {
@@ -109,7 +108,7 @@ export async function updateAssistantWithFile(
     if (isSearchFile) {
         // Get or create vector store
         const vectorStores = await openai.beta.vectorStores.list()
-        let vectorStore = vectorStores.data.find((vs) => vs.name === `Vector Store - ${chatbotName}`)
+        let vectorStore = vectorStores.data.find((vs: any) => vs.name === `Vector Store - ${chatbotName}`)
 
         if (operation === 'add') {
             if (!vectorStore) {
