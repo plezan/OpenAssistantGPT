@@ -1,10 +1,9 @@
 import { db } from "@/lib/db"
 import { z } from "zod"
 import OpenAI from "openai"
-import { put, del } from '@vercel/blob'
-import { fileTypes as codeFile } from "@/lib/validations/codeInterpreter"
-import { fileTypes as searchFile } from "@/lib/validations/fileSearch"
 import { fileUpdateSchema } from "@/lib/validations/apiFile"
+import { getFileWithChatbotOwnership } from "@/lib/auth/chatbot-access"
+import { uploadFileToServices, deleteFileFromServices, updateAssistantWithFile } from "@/lib/openai/file-operations"
 
 export const maxDuration = 60
 
@@ -15,37 +14,6 @@ const routeContextSchema = z.object({
     }),
 })
 
-async function verifyFileAccess(chatbotId: string, fileId: string) {
-    const file = await db.file.findFirst({
-        where: {
-            id: fileId,
-            ChatbotFiles: {
-                some: {
-                    chatbotId: chatbotId,
-                },
-            },
-        },
-        include: {
-            ChatbotFiles: {
-                where: {
-                    chatbotId: chatbotId,
-                },
-                include: {
-                    chatbot: {
-                        select: {
-                            id: true,
-                            userId: true,
-                            name: true,
-                            openaiId: true,
-                        },
-                    },
-                },
-            },
-        },
-    })
-
-    return file
-}
 
 // GET /api/chatbots/[chatbotId]/files/[fileId] - Get file metadata
 export async function GET(
@@ -55,7 +23,7 @@ export async function GET(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const file = await verifyFileAccess(params.chatbotId, params.fileId)
+        const file = await getFileWithChatbotOwnership(params.chatbotId, params.fileId)
 
         if (!file) {
             return new Response("File not found", { status: 404 })
@@ -84,15 +52,24 @@ export async function PUT(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const file = await verifyFileAccess(params.chatbotId, params.fileId)
+        const file = await getFileWithChatbotOwnership(params.chatbotId, params.fileId)
 
         if (!file) {
             return new Response("File not found", { status: 404 })
         }
 
-        const chatbot = file.ChatbotFiles[0].chatbot
-        const body = await req.json()
-        const { filename, content } = fileUpdateSchema.parse(body)
+        // Get chatbot details
+        const chatbot = await db.chatbot.findUnique({
+            where: { id: params.chatbotId },
+            select: { id: true, userId: true, name: true, openaiId: true }
+        })
+
+        if (!chatbot) {
+            return new Response("Chatbot not found", { status: 404 })
+        }
+
+        const json = await req.json()
+        const body = fileUpdateSchema.parse(json)
 
         // Validate file extension
         const validExtensions = [...codeFile, ...searchFile]
@@ -264,13 +241,21 @@ export async function DELETE(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const file = await verifyFileAccess(params.chatbotId, params.fileId)
+        const file = await getFileWithChatbotOwnership(params.chatbotId, params.fileId)
 
         if (!file) {
             return new Response("File not found", { status: 404 })
         }
 
-        const chatbot = file.ChatbotFiles[0].chatbot
+        // Get chatbot details
+        const chatbot = await db.chatbot.findUnique({
+            where: { id: params.chatbotId },
+            select: { id: true, userId: true, name: true, openaiId: true }
+        })
+
+        if (!chatbot) {
+            return new Response("Chatbot not found", { status: 404 })
+        }
 
         // Get OpenAI config
         const openAIConfig = await db.openAIConfig.findUnique({

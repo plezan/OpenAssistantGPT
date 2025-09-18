@@ -1,12 +1,11 @@
 import { db } from "@/lib/db"
 import { z } from "zod"
 import OpenAI from "openai"
-import { put } from '@vercel/blob'
 import { getUserSubscriptionPlan } from "@/lib/subscription"
 import { RequiresHigherPlanError } from "@/lib/exceptions"
-import { fileTypes as codeFile } from "@/lib/validations/codeInterpreter"
-import { fileTypes as searchFile } from "@/lib/validations/fileSearch"
-import { fileUploadSchema, fileQuerySchema } from "@/lib/validations/apiFile"
+import { fileUploadSchema } from "@/lib/validations/apiFile"
+import { getChatbotWithOwnership } from "@/lib/auth/chatbot-access"
+import { uploadFileToServices, updateAssistantWithFile } from "@/lib/openai/file-operations"
 
 export const maxDuration = 60
 
@@ -24,15 +23,7 @@ export async function GET(
     try {
         const { params } = routeContextSchema.parse(context)
 
-        const chatbot = await db.chatbot.findUnique({
-            where: {
-                id: params.chatbotId,
-            },
-            select: {
-                id: true,
-                userId: true,
-            },
-        })
+        const chatbot = await getChatbotWithOwnership(params.chatbotId)
 
         if (!chatbot) {
             return new Response("Chatbot not found", { status: 404 })
@@ -98,23 +89,10 @@ export async function POST(
             throw new RequiresHigherPlanError()
         }
 
-        const body = await req.json()
-        const { filename, content } = fileUploadSchema.parse(body)
+        const json = await req.json()
+        const body = fileUploadSchema.parse(json)
 
-        // Validate file extension
-        const validExtensions = [...codeFile, ...searchFile]
-        const fileExtension = filename.split('.').pop()?.toLowerCase()
-        if (!fileExtension || !validExtensions.includes(fileExtension)) {
-            return new Response(`Invalid file extension. Supported: ${validExtensions.join(', ')}`, { status: 400 })
-        }
-
-        // Decode base64 content
-        const fileBuffer = Buffer.from(content, 'base64')
-
-        // Upload to Vercel Blob
-        const blob = await put(filename, fileBuffer, {
-            access: 'public',
-        })
+        const { filename, content } = body
 
         // Get OpenAI config
         const openAIConfig = await db.openAIConfig.findUnique({
@@ -134,84 +112,58 @@ export async function POST(
             apiKey: openAIConfig.globalAPIKey,
         })
 
-        // Upload to OpenAI
-        const openaiFile = await openai.files.create({
-            file: await fetch(blob.url),
-            purpose: 'assistants',
-        })
-
-        // Create file record
-        const newFile = await db.file.create({
-            data: {
-                name: filename,
-                blobUrl: blob.url,
-                openAIFileId: openaiFile.id,
-                userId: chatbot.userId,
-            },
-        })
-
-        // Link file to chatbot
-        await db.chatbotFiles.create({
-            data: {
-                chatbotId: chatbot.id,
-                fileId: newFile.id,
-            },
-        })
-
-        // Update chatbot assistant with new file
-        const isCodeFile = codeFile.includes(fileExtension)
-        const isSearchFile = searchFile.includes(fileExtension)
-
-        if (isSearchFile) {
-            // Get existing vector stores
-            const vectorStores = await openai.beta.vectorStores.list()
-            let vectorStore = vectorStores.data.find((vs) => vs.name === `Vector Store - ${chatbot.name}`)
-
-            if (!vectorStore) {
-                // Create new vector store
-                vectorStore = await openai.beta.vectorStores.create({
-                    name: `Vector Store - ${chatbot.name}`,
-                    file_ids: [openaiFile.id],
-                })
-            } else {
-                // Add file to existing vector store
-                await openai.beta.vectorStores.files.create(vectorStore.id, {
-                    file_id: openaiFile.id,
-                })
-            }
-
-            // Update assistant with vector store
-            await openai.beta.assistants.update(chatbot.openaiId, {
-                tool_resources: {
-                    file_search: {
-                        vector_store_ids: [vectorStore.id],
-                    },
-                },
-            })
+        // Upload file to both services
+        const uploadResult = await uploadFileToServices(filename, content, openai)
+        if (!uploadResult.success) {
+            return new Response(`File upload failed: ${uploadResult.error}`, { status: 500 })
         }
 
-        if (isCodeFile) {
-            // Get current assistant
-            const assistant = await openai.beta.assistants.retrieve(chatbot.openaiId)
-            const currentFileIds = assistant.tool_resources?.code_interpreter?.file_ids || []
-
-            // Update assistant with new file
-            await openai.beta.assistants.update(chatbot.openaiId, {
-                tool_resources: {
-                    code_interpreter: {
-                        file_ids: [...currentFileIds, openaiFile.id],
-                    },
+        // Database transaction for atomic operations
+        const result = await db.$transaction(async (tx) => {
+            // Create file record
+            const newFile = await tx.file.create({
+                data: {
+                    name: filename,
+                    blobUrl: uploadResult.blobUrl!,
+                    openAIFileId: uploadResult.fileId!,
+                    userId: chatbot.userId,
                 },
             })
+
+            // Link file to chatbot
+            await tx.chatbotFiles.create({
+                data: {
+                    chatbotId: chatbot.id,
+                    fileId: newFile.id,
+                },
+            })
+
+            return newFile
+        })
+
+        // Update OpenAI assistant (outside transaction as it's external service)
+        try {
+            await updateAssistantWithFile(
+                chatbot.id,
+                chatbot.name,
+                chatbot.openaiId,
+                uploadResult.fileId!,
+                filename,
+                openai,
+                'add'
+            )
+        } catch (error) {
+            console.error('Failed to update assistant:', error)
+            // Continue - file is still usable even if assistant update fails
         }
 
         return new Response(JSON.stringify({
             file: {
-                id: newFile.id,
-                name: newFile.name,
-                openAIFileId: newFile.openAIFileId,
-                blobUrl: newFile.blobUrl,
-                createdAt: newFile.createdAt,
+                id: result.id,
+                name: result.name,
+                openAIFileId: result.openAIFileId,
+                blobUrl: result.blobUrl,
+                createdAt: result.createdAt,
             },
         }), { status: 201 })
 
